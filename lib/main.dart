@@ -50,6 +50,7 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
   final List<AssetEntity> _trashQueue = [];
   final List<SwipeAction> _history = [];
   final Map<String, Uint8List> _thumbCache = {};
+  final Map<String, AssetEntity> _entityCache = {};
 
   final Set<String> _keptIds = {};
   final Set<String> _trashedIds = {};
@@ -82,7 +83,6 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
     super.dispose();
   }
 
-  /// Flush state whenever the user minimizes or closes the app
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.inactive ||
@@ -92,12 +92,10 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
   }
 
   // ---------------------------------------------------------------------------
-  // Guaranteed iOS Sandbox Storage (Uses NSTemporaryDirectory Parent Container)
+  // Guaranteed iOS Sandbox Storage
   // ---------------------------------------------------------------------------
 
   Directory _getSandboxDocumentsDir() {
-    // Directory.systemTemp on iOS is always <SandboxRoot>/tmp
-    // Its parent is always <SandboxRoot>, even in release/sideloaded builds
     final String sandboxRoot =
         Platform.environment['HOME'] ?? Directory.systemTemp.parent.path;
     final Directory docsDir = Directory('$sandboxRoot/Documents');
@@ -143,6 +141,7 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
     for (final String id in _trashedIds) {
       final AssetEntity? entity = await AssetEntity.fromId(id);
       if (entity != null) {
+        _entityCache[id] = entity;
         if (!_trashQueue.any((e) => e.id == entity.id)) {
           _trashQueue.add(entity);
         }
@@ -224,7 +223,6 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
     }
   }
 
-  /// Automatically skips pages of already-kept or already-trashed photos
   Future<void> _loadNextPage() async {
     if (_currentAlbum == null || !_hasMore || _isFetchingPage) return;
     _isFetchingPage = true;
@@ -245,6 +243,10 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
         _currentPage++;
         if (pageAssets.length < _pageSize) {
           _hasMore = false;
+        }
+
+        for (final asset in pageAssets) {
+          _entityCache[asset.id] = asset;
         }
 
         final List<AssetEntity> unreviewed = pageAssets.where((asset) {
@@ -322,6 +324,7 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
 
     HapticFeedback.lightImpact();
     final currentAsset = _assets[_currentIndex];
+    _entityCache[currentAsset.id] = currentAsset;
 
     setState(() {
       _history.add(SwipeAction(
@@ -330,6 +333,8 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
       ));
 
       if (keep) {
+        // Re-insert so the most recently kept ID is always at the end of the Set
+        _keptIds.remove(currentAsset.id);
         _keptIds.add(currentAsset.id);
       } else {
         _trashedIds.add(currentAsset.id);
@@ -343,9 +348,7 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
       _isDragging = false;
     });
 
-    // Commit immediately to iOS flash storage
     _saveStateToDiskSync();
-
     _preloadThumbnails(_currentIndex);
 
     if (_assets.length - _currentIndex <= 10) {
@@ -370,6 +373,183 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
     });
 
     _saveStateToDiskSync();
+  }
+
+  // ---------------------------------------------------------------------------
+  // NEW: Kept Photos Review Bottom Sheet (Move Kept -> Trash or Back to Deck)
+  // ---------------------------------------------------------------------------
+
+  void _showKeptReviewSheet() {
+    if (_keptIds.isEmpty) return;
+    HapticFeedback.mediumImpact();
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF16161C),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            // Most recently kept photos appear first
+            final List<String> reversedKeptIds =
+            _keptIds.toList().reversed.toList();
+
+            return DraggableScrollableSheet(
+              expand: false,
+              initialChildSize: 0.75,
+              minChildSize: 0.45,
+              maxChildSize: 0.92,
+              builder: (context, scrollController) {
+                return Column(
+                  children: [
+                    const SizedBox(height: 12),
+                    Container(
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: Colors.white24,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Kept Photos (${reversedKeptIds.length})',
+                                  style: const TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                                const Text(
+                                  'Tap to move to Trash • Hold to re-swipe',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Colors.white54,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              foregroundColor: Colors.orangeAccent,
+                            ),
+                            onPressed: () {
+                              Navigator.pop(sheetContext);
+                              _resetKeptHistory();
+                            },
+                            icon: const Icon(Icons.refresh_rounded, size: 18),
+                            label: const Text('Reset All'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Divider(color: Colors.white12, height: 1),
+                    Expanded(
+                      child: GridView.builder(
+                        controller: scrollController,
+                        padding: const EdgeInsets.all(12),
+                        gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 3,
+                          crossAxisSpacing: 8,
+                          mainAxisSpacing: 8,
+                        ),
+                        itemCount: reversedKeptIds.length,
+                        itemBuilder: (context, index) {
+                          final String id = reversedKeptIds[index];
+                          return GestureDetector(
+                            // Tap: Move directly from Kept -> Trash Queue
+                            onTap: () async {
+                              HapticFeedback.selectionClick();
+                              final AssetEntity? entity = _entityCache[id] ??
+                                  await AssetEntity.fromId(id);
+
+                              setState(() {
+                                _keptIds.remove(id);
+                                if (entity != null) {
+                                  _entityCache[id] = entity;
+                                  _trashedIds.add(id);
+                                  if (!_trashQueue.any((e) => e.id == id)) {
+                                    _trashQueue.add(entity);
+                                  }
+                                }
+                              });
+                              _saveStateToDiskSync();
+                              setSheetState(() {});
+
+                              if (_keptIds.isEmpty && sheetContext.mounted) {
+                                Navigator.pop(sheetContext);
+                              }
+                            },
+                            // Long-press: Put photo right back onto active card deck
+                            onLongPress: () async {
+                              HapticFeedback.heavyImpact();
+                              final AssetEntity? entity = _entityCache[id] ??
+                                  await AssetEntity.fromId(id);
+
+                              if (entity != null) {
+                                setState(() {
+                                  _keptIds.remove(id);
+                                  _assets.insert(
+                                    _currentIndex.clamp(0, _assets.length),
+                                    entity,
+                                  );
+                                });
+                                _saveStateToDiskSync();
+                                _preloadThumbnails(_currentIndex);
+                                if (sheetContext.mounted) {
+                                  Navigator.pop(sheetContext);
+                                }
+                              }
+                            },
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(10),
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  _buildGridThumbnailById(id),
+                                  Positioned(
+                                    top: 6,
+                                    right: 6,
+                                    child: Container(
+                                      padding: const EdgeInsets.all(4),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withAlpha(170),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: const Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 16,
+                                        color: Colors.redAccent,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                );
+              },
+            );
+          },
+        );
+      },
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -545,6 +725,32 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
     );
   }
 
+  Widget _buildGridThumbnailById(String id) {
+    final Uint8List? cached = _thumbCache[id];
+    if (cached != null) {
+      return Image.memory(cached, fit: BoxFit.cover);
+    }
+    return FutureBuilder<Uint8List?>(
+      future: () async {
+        final AssetEntity? entity =
+            _entityCache[id] ?? await AssetEntity.fromId(id);
+        if (entity == null) return null;
+        _entityCache[id] = entity;
+        return entity.thumbnailDataWithSize(
+          const ThumbnailSize(300, 300),
+          quality: 75,
+        );
+      }(),
+      builder: (context, snapshot) {
+        if (snapshot.data != null) {
+          _thumbCache[id] = snapshot.data!;
+          return Image.memory(snapshot.data!, fit: BoxFit.cover);
+        }
+        return Container(color: Colors.white10);
+      },
+    );
+  }
+
   Widget _buildGridThumbnail(AssetEntity asset) {
     final Uint8List? cached = _thumbCache[asset.id];
     if (cached != null) {
@@ -608,6 +814,21 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
               tooltip: 'Undo last swipe',
               onPressed: _undoLastSwipe,
             ),
+          if (_keptIds.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(right: 6.0),
+              child: FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.greenAccent.withAlpha(38),
+                  foregroundColor: Colors.greenAccent,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  minimumSize: const Size(0, 36),
+                ),
+                onPressed: _showKeptReviewSheet,
+                icon: const Icon(Icons.favorite_rounded, size: 15),
+                label: Text('${_keptIds.length}'),
+              ),
+            ),
           if (_trashQueue.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(right: 12.0),
@@ -615,9 +836,11 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
                 style: FilledButton.styleFrom(
                   backgroundColor: Colors.redAccent.withAlpha(51),
                   foregroundColor: Colors.redAccent,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  minimumSize: const Size(0, 36),
                 ),
                 onPressed: _showTrashReviewSheet,
-                icon: const Icon(Icons.delete_outline, size: 18),
+                icon: const Icon(Icons.delete_outline, size: 17),
                 label: Text('${_trashQueue.length}'),
               ),
             ),
@@ -636,8 +859,8 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
     }
 
     final String progressText = _assets.isEmpty
-        ? '0 left • ${_keptIds.length} kept'
-        : '${_currentIndex + 1}/${_assets.length}${_hasMore ? '+' : ''} • ${_keptIds.length} kept';
+        ? '0 left'
+        : '${_currentIndex + 1} / ${_assets.length}${_hasMore ? '+' : ''}';
 
     return PopupMenuButton<AssetPathEntity>(
       onSelected: _switchAlbum,
@@ -751,13 +974,6 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              if (_keptIds.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(
-                  '${_keptIds.length} kept photos saved & hidden across restarts',
-                  style: const TextStyle(color: Colors.white54, fontSize: 13),
-                ),
-              ],
               const SizedBox(height: 24),
               if (_trashQueue.isNotEmpty) ...[
                 FilledButton.icon(
@@ -777,9 +993,13 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
               ],
               if (_keptIds.isNotEmpty)
                 OutlinedButton.icon(
-                  onPressed: _resetKeptHistory,
-                  icon: const Icon(Icons.refresh_rounded, size: 18),
-                  label: const Text('Reset Kept History & Re-Review'),
+                  onPressed: _showKeptReviewSheet,
+                  icon: const Icon(
+                    Icons.favorite_border_rounded,
+                    size: 18,
+                    color: Colors.greenAccent,
+                  ),
+                  label: Text('Review Kept Photos (${_keptIds.length})'),
                 ),
             ],
           ),
