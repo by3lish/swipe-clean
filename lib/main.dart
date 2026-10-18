@@ -1,5 +1,7 @@
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 void main() {
@@ -28,6 +30,12 @@ class SwipeAction {
   SwipeAction({required this.asset, required this.markedForDeletion});
 }
 
+class AlbumInfo {
+  final AssetPathEntity album;
+  final int count;
+  AlbumInfo({required this.album, required this.count});
+}
+
 class SwipeCleanerScreen extends StatefulWidget {
   const SwipeCleanerScreen({super.key});
 
@@ -40,11 +48,15 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
   final List<AssetEntity> _trashQueue = [];
   final List<SwipeAction> _history = [];
   final Map<String, Uint8List> _thumbCache = {};
+  final Set<String> _keptIds = {};
 
-  AssetPathEntity? _recentAlbum;
+  List<AlbumInfo> _albums = [];
+  AssetPathEntity? _currentAlbum;
+
   int _currentIndex = 0;
   int _currentPage = 0;
   bool _isLoading = true;
+  bool _isFetchingPage = false;
   bool _hasMore = true;
 
   Offset _dragOffset = Offset.zero;
@@ -59,45 +71,148 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
     _initGallery();
   }
 
+  // ---------------------------------------------------------------------------
+  // Zero-Dependency Persistence (iOS App Sandbox Documents Directory)
+  // ---------------------------------------------------------------------------
+
+  File? _getKeptStorageFile() {
+    final String? home = Platform.environment['HOME'];
+    if (home == null) return null;
+    final Directory docsDir = Directory('$home/Documents');
+    if (!docsDir.existsSync()) {
+      docsDir.createSync(recursive: true);
+    }
+    return File('${docsDir.path}/kept_photos.txt');
+  }
+
+  Future<void> _loadKeptIds() async {
+    try {
+      final File? file = _getKeptStorageFile();
+      if (file != null && await file.exists()) {
+        final List<String> lines = await file.readAsLines();
+        _keptIds.addAll(lines.where((line) => line.trim().isNotEmpty));
+      }
+    } catch (_) {
+      // Ignore file read errors on first launch
+    }
+  }
+
+  Future<void> _saveKeptIdsToDisk() async {
+    try {
+      final File? file = _getKeptStorageFile();
+      if (file != null) {
+        await file.writeAsString(_keptIds.join('\n'));
+      }
+    } catch (_) {
+      // Ignore write errors
+    }
+  }
+
+  Future<void> _resetKeptHistory() async {
+    HapticFeedback.mediumImpact();
+    _keptIds.clear();
+    await _saveKeptIdsToDisk();
+    if (_currentAlbum != null) {
+      await _switchAlbum(_currentAlbum!);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Gallery & Album Initialization
+  // ---------------------------------------------------------------------------
+
   Future<void> _initGallery() async {
+    await _loadKeptIds();
+
     final PermissionState ps = await PhotoManager.requestPermissionExtend();
     if (!ps.hasAccess) {
       setState(() => _isLoading = false);
       return;
     }
 
-    final List<AssetPathEntity> albums = await PhotoManager.getAssetPathList(
+    final List<AssetPathEntity> rawAlbums = await PhotoManager.getAssetPathList(
       type: RequestType.image,
-      onlyAll: true,
+      onlyAll: false,
     );
 
-    if (albums.isNotEmpty) {
-      _recentAlbum = albums.first;
+    final List<AlbumInfo> nonEmptyAlbums = [];
+    for (final album in rawAlbums) {
+      final int count = await album.assetCountAsync;
+      if (count > 0) {
+        nonEmptyAlbums.add(AlbumInfo(album: album, count: count));
+      }
+    }
+
+    if (nonEmptyAlbums.isNotEmpty) {
+      _albums = nonEmptyAlbums;
+      _currentAlbum = nonEmptyAlbums.first.album;
       await _loadNextPage();
     }
-    setState(() => _isLoading = false);
+
+    if (mounted) {
+      setState(() => _isLoading = false);
+    }
   }
 
-  Future<void> _loadNextPage() async {
-    if (_recentAlbum == null || !_hasMore) return;
-
-    final List<AssetEntity> pageAssets = await _recentAlbum!.getAssetListPaged(
-      page: _currentPage,
-      size: _pageSize,
-    );
-
-    if (pageAssets.isEmpty) {
-      setState(() => _hasMore = false);
-      return;
-    }
-
+  Future<void> _switchAlbum(AssetPathEntity newAlbum) async {
+    HapticFeedback.selectionClick();
     setState(() {
-      _assets.addAll(pageAssets);
-      _currentPage++;
-      if (pageAssets.length < _pageSize) _hasMore = false;
+      _currentAlbum = newAlbum;
+      _assets.clear();
+      _history.clear();
+      _currentIndex = 0;
+      _currentPage = 0;
+      _hasMore = true;
+      _isLoading = true;
     });
 
-    _preloadThumbnails(_currentIndex);
+    await _loadNextPage();
+
+    if (mounted) {
+      setState(() => _isLoading = false);
+    }
+  }
+
+  /// Fetches pages in a loop until we have enough unreviewed photos or hit the end
+  Future<void> _loadNextPage() async {
+    if (_currentAlbum == null || !_hasMore || _isFetchingPage) return;
+    _isFetchingPage = true;
+
+    try {
+      final Set<String> trashIds = _trashQueue.map((e) => e.id).toSet();
+
+      while (_assets.length - _currentIndex < 15 && _hasMore) {
+        final List<AssetEntity> pageAssets =
+        await _currentAlbum!.getAssetListPaged(
+          page: _currentPage,
+          size: _pageSize,
+        );
+
+        if (pageAssets.isEmpty) {
+          _hasMore = false;
+          break;
+        }
+
+        _currentPage++;
+        if (pageAssets.length < _pageSize) {
+          _hasMore = false;
+        }
+
+        // Filter out photos already marked Keep or already in the Trash Queue
+        final List<AssetEntity> unreviewed = pageAssets.where((asset) {
+          return !_keptIds.contains(asset.id) && !trashIds.contains(asset.id);
+        }).toList();
+
+        _assets.addAll(unreviewed);
+      }
+
+      if (mounted) {
+        setState(() {});
+        _preloadThumbnails(_currentIndex);
+      }
+    } finally {
+      _isFetchingPage = false;
+    }
   }
 
   Future<void> _preloadThumbnails(int startIndex) async {
@@ -114,18 +229,28 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
       }
     }
 
-    if (_currentIndex > 5) {
-      final oldId = _assets[_currentIndex - 5].id;
+    if (_currentIndex > 6) {
+      final oldId = _assets[_currentIndex - 6].id;
       _thumbCache.remove(oldId);
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Swipe Gestures & Haptics
+  // ---------------------------------------------------------------------------
 
   void _onPanStart(DragStartDetails details) {
     setState(() => _isDragging = true);
   }
 
   void _onPanUpdate(DragUpdateDetails details) {
+    final bool wasOverThreshold = _dragOffset.dx.abs() >= _swipeThreshold;
     setState(() => _dragOffset += details.delta);
+    final bool isOverThreshold = _dragOffset.dx.abs() >= _swipeThreshold;
+
+    if (!wasOverThreshold && isOverThreshold) {
+      HapticFeedback.selectionClick();
+    }
   }
 
   void _onPanEnd(DragEndDetails details) {
@@ -146,6 +271,7 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
   void _completeSwipe({required bool keep}) {
     if (_currentIndex >= _assets.length) return;
 
+    HapticFeedback.lightImpact();
     final currentAsset = _assets[_currentIndex];
 
     setState(() {
@@ -154,8 +280,13 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
         markedForDeletion: !keep,
       ));
 
-      if (!keep) {
-        _trashQueue.add(currentAsset);
+      if (keep) {
+        _keptIds.add(currentAsset.id);
+        _saveKeptIdsToDisk();
+      } else {
+        if (!_trashQueue.any((e) => e.id == currentAsset.id)) {
+          _trashQueue.add(currentAsset);
+        }
       }
 
       _currentIndex++;
@@ -173,13 +304,201 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
   void _undoLastSwipe() {
     if (_history.isEmpty) return;
 
+    HapticFeedback.selectionClick();
     final lastAction = _history.removeLast();
+
     setState(() {
       _currentIndex--;
       if (lastAction.markedForDeletion) {
         _trashQueue.removeWhere((e) => e.id == lastAction.asset.id);
+      } else {
+        _keptIds.remove(lastAction.asset.id);
+        _saveKeptIdsToDisk();
       }
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Trash Review Bottom Sheet & Batch Deletion
+  // ---------------------------------------------------------------------------
+
+  void _showTrashReviewSheet() {
+    if (_trashQueue.isEmpty) return;
+    HapticFeedback.mediumImpact();
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF16161C),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            return DraggableScrollableSheet(
+              expand: false,
+              initialChildSize: 0.72,
+              minChildSize: 0.45,
+              maxChildSize: 0.92,
+              builder: (context, scrollController) {
+                return Column(
+                  children: [
+                    const SizedBox(height: 12),
+                    Container(
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: Colors.white24,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Trash Queue (${_trashQueue.length})',
+                                style: const TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              const Text(
+                                'Tap any photo to restore it',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.white54,
+                                ),
+                              ),
+                            ],
+                          ),
+                          TextButton.icon(
+                            onPressed: () {
+                              HapticFeedback.lightImpact();
+                              setState(() => _trashQueue.clear());
+                              Navigator.pop(sheetContext);
+                            },
+                            icon: const Icon(Icons.restore_rounded, size: 18),
+                            label: const Text('Restore All'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Divider(color: Colors.white12, height: 1),
+                    Expanded(
+                      child: GridView.builder(
+                        controller: scrollController,
+                        padding: const EdgeInsets.all(12),
+                        gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 3,
+                          crossAxisSpacing: 8,
+                          mainAxisSpacing: 8,
+                        ),
+                        itemCount: _trashQueue.length,
+                        itemBuilder: (context, index) {
+                          final asset = _trashQueue[index];
+                          return GestureDetector(
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              setState(() {
+                                _trashQueue.removeAt(index);
+                              });
+                              setSheetState(() {});
+                              if (_trashQueue.isEmpty) {
+                                Navigator.pop(sheetContext);
+                              }
+                            },
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(10),
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  _buildGridThumbnail(asset),
+                                  Positioned(
+                                    top: 6,
+                                    right: 6,
+                                    child: Container(
+                                      padding: const EdgeInsets.all(4),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withAlpha(170),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: const Icon(
+                                        Icons.undo_rounded,
+                                        size: 16,
+                                        color: Colors.greenAccent,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    SafeArea(
+                      top: false,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+                        child: SizedBox(
+                          width: double.infinity,
+                          height: 52,
+                          child: FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: Colors.redAccent,
+                              foregroundColor: Colors.white,
+                            ),
+                            onPressed: () {
+                              Navigator.pop(sheetContext);
+                              _commitTrashDeletion();
+                            },
+                            icon: const Icon(Icons.delete_forever_rounded),
+                            label: Text(
+                              'Delete ${_trashQueue.length} Photos',
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildGridThumbnail(AssetEntity asset) {
+    final Uint8List? cached = _thumbCache[asset.id];
+    if (cached != null) {
+      return Image.memory(cached, fit: BoxFit.cover);
+    }
+    return FutureBuilder<Uint8List?>(
+      future: asset.thumbnailDataWithSize(
+        const ThumbnailSize(300, 300),
+        quality: 75,
+      ),
+      builder: (context, snapshot) {
+        if (snapshot.data != null) {
+          _thumbCache[asset.id] = snapshot.data!;
+          return Image.memory(snapshot.data!, fit: BoxFit.cover);
+        }
+        return Container(color: Colors.white10);
+      },
+    );
   }
 
   Future<void> _commitTrashDeletion() async {
@@ -190,6 +509,7 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
     await PhotoManager.editor.deleteWithIds(idsToDelete);
 
     if (deletedIds.isNotEmpty && mounted) {
+      HapticFeedback.mediumImpact();
       setState(() {
         _trashQueue.removeWhere((e) => deletedIds.contains(e.id));
         _history.removeWhere((h) => deletedIds.contains(h.asset.id));
@@ -197,24 +517,24 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Moved ${deletedIds.length} photos to Recently Deleted'),
+          content:
+          Text('Moved ${deletedIds.length} photos to Recently Deleted'),
           behavior: SnackBarBehavior.floating,
         ),
       );
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // UI Builders
+  // ---------------------------------------------------------------------------
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.transparent,
-        title: Text(
-          _assets.isEmpty
-              ? 'Swipe Clean'
-              : '${_currentIndex + 1} / ${_assets.length}${_hasMore ? '+' : ''}',
-          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-        ),
+        title: _buildAlbumDropdown(),
         actions: [
           if (_history.isNotEmpty)
             IconButton(
@@ -230,9 +550,9 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
                   backgroundColor: Colors.redAccent.withAlpha(51),
                   foregroundColor: Colors.redAccent,
                 ),
-                onPressed: _commitTrashDeletion,
+                onPressed: _showTrashReviewSheet,
                 icon: const Icon(Icons.delete_outline, size: 18),
-                label: Text('Delete (${_trashQueue.length})'),
+                label: Text('${_trashQueue.length}'),
               ),
             ),
         ],
@@ -241,12 +561,94 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
     );
   }
 
+  Widget _buildAlbumDropdown() {
+    if (_albums.isEmpty || _currentAlbum == null) {
+      return const Text(
+        'Swipe Clean',
+        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+      );
+    }
+
+    final String progressText = _assets.isEmpty
+        ? '0 / 0'
+        : '${_currentIndex + 1} / ${_assets.length}${_hasMore ? '+' : ''}';
+
+    return PopupMenuButton<AssetPathEntity>(
+      onSelected: _switchAlbum,
+      color: const Color(0xFF1E1E26),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      itemBuilder: (context) {
+        return _albums.map((info) {
+          final bool isSelected = info.album.id == _currentAlbum?.id;
+          return PopupMenuItem<AssetPathEntity>(
+            value: info.album,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Flexible(
+                  child: Text(
+                    info.album.name,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontWeight:
+                      isSelected ? FontWeight.bold : FontWeight.normal,
+                      color: isSelected ? Colors.greenAccent : Colors.white,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Text(
+                  '${info.count}',
+                  style: const TextStyle(color: Colors.white54, fontSize: 12),
+                ),
+              ],
+            ),
+          );
+        }).toList();
+      },
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        _currentAlbum!.name,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    const Icon(Icons.keyboard_arrow_down_rounded, size: 18),
+                  ],
+                ),
+                Text(
+                  progressText,
+                  style: const TextStyle(fontSize: 11, color: Colors.white54),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildBody() {
     if (_isLoading) {
       return const Center(child: CircularProgressIndicator());
     }
 
-    if (_assets.isEmpty) {
+    if (_albums.isEmpty) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -264,22 +666,57 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
 
     if (_currentIndex >= _assets.length) {
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Icons.check_circle_outline, size: 64, color: Colors.greenAccent),
-            const SizedBox(height: 16),
-            const Text('All caught up!', style: TextStyle(fontSize: 20)),
-            if (_trashQueue.isNotEmpty) ...[
-              const SizedBox(height: 16),
-              FilledButton.icon(
-                style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
-                onPressed: _commitTrashDeletion,
-                icon: const Icon(Icons.delete_forever),
-                label: Text('Confirm Delete (${_trashQueue.length} photos)'),
+        child: Padding(
+          padding: const EdgeInsets.all(24.0),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.check_circle_outline,
+                size: 64,
+                color: Colors.greenAccent,
               ),
+              const SizedBox(height: 16),
+              Text(
+                'All caught up in ${_currentAlbum?.name ?? "this album"}!',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (_keptIds.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '${_keptIds.length} kept photos hidden across sessions',
+                  style: const TextStyle(color: Colors.white54, fontSize: 13),
+                ),
+              ],
+              const SizedBox(height: 24),
+              if (_trashQueue.isNotEmpty) ...[
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.redAccent,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 24,
+                      vertical: 14,
+                    ),
+                  ),
+                  onPressed: _showTrashReviewSheet,
+                  icon: const Icon(Icons.delete_sweep_rounded),
+                  label: Text('Review & Delete (${_trashQueue.length})'),
+                ),
+                const SizedBox(height: 12),
+              ],
+              if (_keptIds.isNotEmpty)
+                OutlinedButton.icon(
+                  onPressed: _resetKeptHistory,
+                  icon: const Icon(Icons.refresh_rounded, size: 18),
+                  label: const Text('Reset Kept History & Re-Review'),
+                ),
             ],
-          ],
+          ),
         ),
       );
     }
@@ -294,7 +731,8 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
               children: [
                 if (_currentIndex + 1 < _assets.length)
                   Transform.scale(
-                    scale: (0.92 + (_dragOffset.distance / 3000)).clamp(0.92, 1.0),
+                    scale: (0.92 + (_dragOffset.distance / 3000))
+                        .clamp(0.92, 1.0),
                     child: _buildPhotoCard(_assets[_currentIndex + 1]),
                   ),
                 GestureDetector(
@@ -337,7 +775,11 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
         color: const Color(0xFF1A1A20),
         borderRadius: BorderRadius.circular(20),
         boxShadow: const [
-          BoxShadow(color: Colors.black54, blurRadius: 16, offset: Offset(0, 8)),
+          BoxShadow(
+            color: Colors.black54,
+            blurRadius: 16,
+            offset: Offset(0, 8),
+          ),
         ],
       ),
       clipBehavior: Clip.antiAlias,
