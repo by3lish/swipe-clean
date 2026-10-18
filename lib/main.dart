@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const GalleryCleanerApp());
 }
 
@@ -43,12 +44,15 @@ class SwipeCleanerScreen extends StatefulWidget {
   State<SwipeCleanerScreen> createState() => _SwipeCleanerScreenState();
 }
 
-class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
+class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
+    with WidgetsBindingObserver {
   final List<AssetEntity> _assets = [];
   final List<AssetEntity> _trashQueue = [];
   final List<SwipeAction> _history = [];
   final Map<String, Uint8List> _thumbCache = {};
+
   final Set<String> _keptIds = {};
+  final Set<String> _trashedIds = {};
 
   List<AlbumInfo> _albums = [];
   AssetPathEntity? _currentAlbum;
@@ -62,56 +66,101 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
   Offset _dragOffset = Offset.zero;
   bool _isDragging = false;
 
-  static const int _pageSize = 50;
+  static const int _pageSize = 80;
   static const double _swipeThreshold = 110.0;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initGallery();
   }
 
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Flush state whenever the user minimizes or closes the app
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      _saveStateToDiskSync();
+    }
+  }
+
   // ---------------------------------------------------------------------------
-  // Zero-Dependency Persistence (iOS App Sandbox Documents Directory)
+  // Guaranteed iOS Sandbox Storage (Uses NSTemporaryDirectory Parent Container)
   // ---------------------------------------------------------------------------
 
-  File? _getKeptStorageFile() {
-    final String? home = Platform.environment['HOME'];
-    if (home == null) return null;
-    final Directory docsDir = Directory('$home/Documents');
+  Directory _getSandboxDocumentsDir() {
+    // Directory.systemTemp on iOS is always <SandboxRoot>/tmp
+    // Its parent is always <SandboxRoot>, even in release/sideloaded builds
+    final String sandboxRoot =
+        Platform.environment['HOME'] ?? Directory.systemTemp.parent.path;
+    final Directory docsDir = Directory('$sandboxRoot/Documents');
     if (!docsDir.existsSync()) {
       docsDir.createSync(recursive: true);
     }
-    return File('${docsDir.path}/kept_photos.txt');
+    return docsDir;
   }
 
-  Future<void> _loadKeptIds() async {
+  File get _keptFile => File('${_getSandboxDocumentsDir().path}/kept_ids.txt');
+  File get _trashFile =>
+      File('${_getSandboxDocumentsDir().path}/trash_ids.txt');
+
+  void _loadPersistedIdsSync() {
     try {
-      final File? file = _getKeptStorageFile();
-      if (file != null && await file.exists()) {
-        final List<String> lines = await file.readAsLines();
-        _keptIds.addAll(lines.where((line) => line.trim().isNotEmpty));
+      if (_keptFile.existsSync()) {
+        final lines = _keptFile.readAsLinesSync();
+        _keptIds.addAll(lines.map((e) => e.trim()).where((e) => e.isNotEmpty));
+      }
+      if (_trashFile.existsSync()) {
+        final lines = _trashFile.readAsLinesSync();
+        _trashedIds
+            .addAll(lines.map((e) => e.trim()).where((e) => e.isNotEmpty));
       }
     } catch (_) {
-      // Ignore file read errors on first launch
+      // Ignore read errors on fresh install
     }
   }
 
-  Future<void> _saveKeptIdsToDisk() async {
+  void _saveStateToDiskSync() {
     try {
-      final File? file = _getKeptStorageFile();
-      if (file != null) {
-        await file.writeAsString(_keptIds.join('\n'));
-      }
+      _keptFile.writeAsStringSync(_keptIds.join('\n'), flush: true);
+      _trashFile.writeAsStringSync(_trashedIds.join('\n'), flush: true);
     } catch (_) {
       // Ignore write errors
+    }
+  }
+
+  Future<void> _restoreTrashQueueEntities() async {
+    if (_trashedIds.isEmpty) return;
+    final List<String> missingIds = [];
+
+    for (final String id in _trashedIds) {
+      final AssetEntity? entity = await AssetEntity.fromId(id);
+      if (entity != null) {
+        if (!_trashQueue.any((e) => e.id == entity.id)) {
+          _trashQueue.add(entity);
+        }
+      } else {
+        missingIds.add(id);
+      }
+    }
+
+    if (missingIds.isNotEmpty) {
+      _trashedIds.removeAll(missingIds);
+      _saveStateToDiskSync();
     }
   }
 
   Future<void> _resetKeptHistory() async {
     HapticFeedback.mediumImpact();
     _keptIds.clear();
-    await _saveKeptIdsToDisk();
+    _saveStateToDiskSync();
     if (_currentAlbum != null) {
       await _switchAlbum(_currentAlbum!);
     }
@@ -122,13 +171,15 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
   // ---------------------------------------------------------------------------
 
   Future<void> _initGallery() async {
-    await _loadKeptIds();
+    _loadPersistedIdsSync();
 
     final PermissionState ps = await PhotoManager.requestPermissionExtend();
     if (!ps.hasAccess) {
       setState(() => _isLoading = false);
       return;
     }
+
+    await _restoreTrashQueueEntities();
 
     final List<AssetPathEntity> rawAlbums = await PhotoManager.getAssetPathList(
       type: RequestType.image,
@@ -173,14 +224,12 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
     }
   }
 
-  /// Fetches pages in a loop until we have enough unreviewed photos or hit the end
+  /// Automatically skips pages of already-kept or already-trashed photos
   Future<void> _loadNextPage() async {
     if (_currentAlbum == null || !_hasMore || _isFetchingPage) return;
     _isFetchingPage = true;
 
     try {
-      final Set<String> trashIds = _trashQueue.map((e) => e.id).toSet();
-
       while (_assets.length - _currentIndex < 15 && _hasMore) {
         final List<AssetEntity> pageAssets =
         await _currentAlbum!.getAssetListPaged(
@@ -198,9 +247,9 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
           _hasMore = false;
         }
 
-        // Filter out photos already marked Keep or already in the Trash Queue
         final List<AssetEntity> unreviewed = pageAssets.where((asset) {
-          return !_keptIds.contains(asset.id) && !trashIds.contains(asset.id);
+          return !_keptIds.contains(asset.id) &&
+              !_trashedIds.contains(asset.id);
         }).toList();
 
         _assets.addAll(unreviewed);
@@ -236,7 +285,7 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
   }
 
   // ---------------------------------------------------------------------------
-  // Swipe Gestures & Haptics
+  // Swipe Gestures & Immediate Persistence
   // ---------------------------------------------------------------------------
 
   void _onPanStart(DragStartDetails details) {
@@ -282,8 +331,8 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
 
       if (keep) {
         _keptIds.add(currentAsset.id);
-        _saveKeptIdsToDisk();
       } else {
+        _trashedIds.add(currentAsset.id);
         if (!_trashQueue.any((e) => e.id == currentAsset.id)) {
           _trashQueue.add(currentAsset);
         }
@@ -293,6 +342,9 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
       _dragOffset = Offset.zero;
       _isDragging = false;
     });
+
+    // Commit immediately to iOS flash storage
+    _saveStateToDiskSync();
 
     _preloadThumbnails(_currentIndex);
 
@@ -310,12 +362,14 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
     setState(() {
       _currentIndex--;
       if (lastAction.markedForDeletion) {
+        _trashedIds.remove(lastAction.asset.id);
         _trashQueue.removeWhere((e) => e.id == lastAction.asset.id);
       } else {
         _keptIds.remove(lastAction.asset.id);
-        _saveKeptIdsToDisk();
       }
     });
+
+    _saveStateToDiskSync();
   }
 
   // ---------------------------------------------------------------------------
@@ -369,7 +423,7 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
                                 ),
                               ),
                               const Text(
-                                'Tap any photo to restore it',
+                                'Tap any photo to keep it instead',
                                 style: TextStyle(
                                   fontSize: 12,
                                   color: Colors.white54,
@@ -380,11 +434,18 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
                           TextButton.icon(
                             onPressed: () {
                               HapticFeedback.lightImpact();
-                              setState(() => _trashQueue.clear());
+                              setState(() {
+                                for (final asset in _trashQueue) {
+                                  _trashedIds.remove(asset.id);
+                                  _keptIds.add(asset.id);
+                                }
+                                _trashQueue.clear();
+                              });
+                              _saveStateToDiskSync();
                               Navigator.pop(sheetContext);
                             },
                             icon: const Icon(Icons.restore_rounded, size: 18),
-                            label: const Text('Restore All'),
+                            label: const Text('Keep All'),
                           ),
                         ],
                       ),
@@ -407,8 +468,11 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
                             onTap: () {
                               HapticFeedback.selectionClick();
                               setState(() {
+                                _trashedIds.remove(asset.id);
+                                _keptIds.add(asset.id);
                                 _trashQueue.removeAt(index);
                               });
+                              _saveStateToDiskSync();
                               setSheetState(() {});
                               if (_trashQueue.isEmpty) {
                                 Navigator.pop(sheetContext);
@@ -511,9 +575,11 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
     if (deletedIds.isNotEmpty && mounted) {
       HapticFeedback.mediumImpact();
       setState(() {
+        _trashedIds.removeAll(deletedIds);
         _trashQueue.removeWhere((e) => deletedIds.contains(e.id));
         _history.removeWhere((h) => deletedIds.contains(h.asset.id));
       });
+      _saveStateToDiskSync();
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -570,8 +636,8 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
     }
 
     final String progressText = _assets.isEmpty
-        ? '0 / 0'
-        : '${_currentIndex + 1} / ${_assets.length}${_hasMore ? '+' : ''}';
+        ? '0 left • ${_keptIds.length} kept'
+        : '${_currentIndex + 1}/${_assets.length}${_hasMore ? '+' : ''} • ${_keptIds.length} kept';
 
     return PopupMenuButton<AssetPathEntity>(
       onSelected: _switchAlbum,
@@ -688,7 +754,7 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen> {
               if (_keptIds.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 Text(
-                  '${_keptIds.length} kept photos hidden across sessions',
+                  '${_keptIds.length} kept photos saved & hidden across restarts',
                   style: const TextStyle(color: Colors.white54, fontSize: 13),
                 ),
               ],
