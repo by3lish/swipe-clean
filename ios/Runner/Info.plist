@@ -46,6 +46,6 @@
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>NSPhotoLibraryUsageDescription</key>
-    <string>Grant photo library access to review and delete unwanted images.</string>
+	<string>Grant photo library access to review and delete unwanted photos and videos.</string>
 </dict>
 </plist>
