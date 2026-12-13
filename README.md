@@ -1,114 +1,145 @@
-Swipe Clean
+<div align="center">
+  <img src="ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png" alt="Swipe Clean App Icon" width="128" height="128" />
+  <h1>Swipe Clean</h1>
+  <p><strong>A dark-glass swipe cleaner for iOS photo and video libraries.</strong></p>
+  <p>
+    <a href="https://github.com/by3lish/swipe-clean/actions/workflows/ios-build.yml">
+      <img src="https://github.com/by3lish/swipe-clean/actions/workflows/ios-build.yml/badge.svg" alt="Build Unsigned iOS IPA" />
+    </a>
+    <img src="https://img.shields.io/badge/Platform-iOS%2012.0%2B-0A84FF?style=flat" alt="iOS 12.0+" />
+    <img src="https://img.shields.io/badge/Flutter-Material%203-02569B?style=flat&logo=flutter&logoColor=white" alt="Flutter" />
+    <img src="https://img.shields.io/badge/Dart-%5E3.5.4-0175C2?style=flat&logo=dart&logoColor=white" alt="Dart ^3.5.4" />
+  </p>
+</div>
 
-A minimal, swipe-based photo and video gallery cleaner built with Flutter and Dart. Review your media one item at a time, keep the ones you want, and queue unwanted items for batch deletion.
+Swipe Clean turns camera-roll cleanup into a fast, tactile card-deck workflow. Review photos, Live Photos, and videos one at a time with spring-physics gestures, stage unwanted items safely in a reviewable trash queue, and batch-delete them together through Apple Photos.
 
-Swipe Clean pairs a dynamic dark-glass interface with spring-physics swipe gestures, a 3-card advancing stack, tap-to-zoom fullscreen inspection, album selection, haptic feedback, and persistent review state.
+---
 
-Features
+## Key Features
 
-* Swipe to organize — Swipe right to keep an item or left to queue it for deletion with spring snap-back and velocity-aware fly-off physics.
-* Button controls — Use the frosted bottom action dock for Trash, Undo, or Keep.
-* Fullscreen zoom & video player — Tap any active card to open a pinch-to-zoom / double-tap image preview or interactive video player with audio, scrubber, and quick Keep or Trash actions.
-* Photos, videos, and Live Photos — Auto-play muted videos right on the swipe deck (with on-card mute toggle), plus duration and Live Photo badges across albums.
-* Undo — Reverse recent swipes within the current album session, automatically staying synchronized with review-sheet changes.
-* Album selection — Browse non-empty media albums with live progress and updated post-deletion counts.
-* Keep review — Review kept items, move mistakes to the trash queue, return items to the active deck, or reset kept history.
-* Trash review — Inspect queued deletions, restore individual items, restore all, or confirm batch deletion.
-* Pre-delete confirmation — Review a photo/video breakdown before triggering the iOS system deletion prompt.
-* Persistent state — Save kept and queued IDs atomically across restarts and clean up externally deleted IDs.
-* Limited access support — Manage iOS Limited Photo Library selections directly from the app and auto-refresh when returning from Settings.
-* Tiered thumbnail caching — Separate bounded LRU caches for grid, card, and fullscreen zoom tiers prevent flicker and keep previews crisp.
+* **Spring-Physics Swipe Deck** — Drag left to queue for deletion or right to keep, with velocity-aware curved fly-off animations, spring snap-back on release, and an advancing 3-card stack.
+* **Dynamic Dark-Glass UI** — Deep obsidian canvas (`#08080C`) with a swipe-reactive radial backdrop, frosted top album/counter pills, single-color media frames, and a floating bottom action dock.
+* **Inline & Fullscreen Video Playback** — Videos auto-play muted directly on the active deck card (with a mute toggle and `mixWithOthers` audio behavior), and open into a fullscreen player with audio, play/pause, and timeline scrubbing.
+* **Pinch-to-Zoom Media Inspection** — Tap any active card to open a high-resolution (`2048×2048`) viewer supporting pinch-to-zoom, double-tap zoom toggle, hideable frosted chrome, and direct Keep/Trash actions.
+* **Photos, Videos & Live Photos** — Displays duration badges for videos and `LIVE` indicators for iOS Live Photos across all non-empty albums.
+* **Kept & Trash Review Sheets** — Inspect kept items (move to trash, long-press to return to the deck, or reset history) and review queued deletions before confirming.
+* **Safe Batch Deletion** — Shows an in-app photo/video breakdown dialog before presenting the iOS system confirmation prompt to move items to *Recently Deleted*, preserving the queue on cancellation.
+* **Atomic Persistence & Smart Recovery** — Saves kept and trash IDs atomically in the iOS sandbox, prunes externally deleted assets on startup, supports iOS Limited Photo Library selection, and auto-refreshes permissions when returning from Settings.
+* **Tiered LRU Thumbnail Caching** — Separate bounded caches (`grid`, `card`, `preview`) with in-flight deduplication keep scrolling smooth and prevent low-res thumbnails from degrading deck previews.
 
-How It Works
+---
 
-1. Review Media
+## Controls & Workflow
 
-Items appear in a 3-card dark-glass deck. Drag horizontally or use the bottom dock:
+### Main Review Deck
+| Interaction | Action |
+| :--- | :--- |
+| **Swipe right** or tap **Heart** | Mark item as kept and advance |
+| **Swipe left** or tap **Cross** | Stage item in the trash queue and advance |
+| **Tap card** | Open fullscreen pinch-to-zoom preview / video player |
+| **Tap speaker icon** (video card) | Toggle audio on the active deck video |
+| **Tap Undo** | Reverse the previous swipe in the current album session |
 
-Action	Result
-Swipe right / tap green heart	Keep the item
-Swipe left / tap red cross	Add the item to the trash queue
-Tap the active card	Open pinch-to-zoom fullscreen preview
-Tap the undo button	Reverse the last swipe in the current session
+### Kept Items Sheet
+* **Tap item** — Move from *Kept* to the *Trash Queue*
+* **Long-press item** — Return item directly to the top of the active deck
+* **Reset All** — Confirm clearing kept history so items reappear in the deck
 
-Swiping left stages items in the trash queue without deleting them immediately.
+### Trash Queue Sheet
+* **Tap item** — Restore item to *Kept*
+* **Keep All** — Restore every queued item to *Kept*
+* **Delete** — Confirm summary dialog, then confirm in the iOS system prompt
 
-2. Review Kept Items
+---
 
-Open the green kept counter pill in the top bar:
+## Project Architecture
 
-* Tap an item: Move it to the trash queue.
-* Long-press an item: Return it directly to the top of the active review deck.
-* Reset All: Confirm clearing kept history so items reappear in the deck.
+```text
+lib/
+├── main.dart                           # Entry point & dark theme setup
+├── models/
+│   └── gallery_models.dart             # SwipeAction, AlbumInfo, DeletionSummary & formatters
+├── screens/
+│   └── swipe_cleaner_screen.dart       # Gallery lifecycle, permissions, pagination, undo & modals
+├── services/
+│   ├── asset_video_loader.dart         # AssetEntity.getMediaUrl() / .file VideoPlayer loader
+│   ├── gallery_storage.dart            # Atomic sandbox persistence & batched ID validation
+│   └── thumbnail_cache.dart            # Tiered LRU thumbnail cache with request deduplication
+├── theme/
+│   └── app_theme.dart                  # Obsidian glass color palette & panel decorations
+└── widgets/
+    ├── fullscreen_preview_page.dart    # Zoomable image viewer & fullscreen video player
+    ├── glass_widgets.dart              # Frosted pills, media badges & flicker-free grid thumbnails
+    ├── review_sheets.dart              # KeptReviewSheet & TrashReviewSheet modals
+    └── swipe_deck.dart                 # 3-card spring deck, inline muted video & swipe stamps
+```
 
-Most recently kept items appear first.
+---
 
-3. Review & Delete the Trash Queue
+## Privacy & Persistence
 
-Open the red trash counter pill to inspect queued deletions:
+Swipe Clean operates entirely on-device with zero networking or cloud upload code:
 
-* Tap an item: Restore it to the kept collection.
-* Keep All: Restore all queued items to kept.
-* Delete Items: Confirm the in-app summary, then confirm the iOS system prompt to move items to Recently Deleted.
+* **Local-only state**: Writes only asset identifiers (never image/video copies) to `kept_ids.txt` and `trash_ids.txt` inside the app sandbox `Documents` directory using atomic temp-file replacement.
+* **Startup cleanup**: Validates saved IDs against `PHPhotoLibrary` in bounded batches and removes identifiers that were deleted outside the app.
+* **Permission-respecting**: Handles full access, iOS 14+ Limited Access (`presentLimited`), and denied/Settings recovery cleanly.
 
-Data Persistence
+---
 
-Swipe Clean stores two text files in the iOS sandbox Documents directory:
+## Getting Started
 
-File	Purpose
-kept_ids.txt	Stores IDs of items marked as kept
-trash_ids.txt	Stores IDs of items queued for deletion
+### Prerequisites
+* **Flutter SDK** compatible with **Dart `^3.5.4`**
+* **macOS + Xcode + CocoaPods** for building and running the iOS target
+* An iOS simulator or physical device with photo/video library media
 
-State is saved atomically after swipes and sheet edits, and when the app enters an inactive or paused lifecycle state. On startup, missing IDs that were deleted outside the app are pruned from both trash and kept state.
+### Installation & Local Verification
 
-Tech Stack
-
-* Flutter — Cross-platform UI framework (Material 3).
-* Dart — Programming language (`^3.5.4`).
-* photo_manager — Media permissions, album queries, thumbnail generation, and batch deletion (`^3.12.0`).
-* video_player — Inline muted deck video previews and fullscreen video playback with scrubber and audio controls (`^2.9.5`).
-* Flutter HapticFeedback — Tactile feedback on threshold crossing, swipes, and sheet actions.
-
-Requirements
-
-* Flutter SDK compatible with Dart `^3.5.4` (project metadata targets stable `3.24.5`+).
-* Xcode and the iOS SDK for building the iOS application.
-* An iOS device or simulator with access to a photo library for testing.
-
-Getting Started
-
-1. Clone the Repository
-
-git clone https://github.com/YOUR_USERNAME/swipe-clean.git
+```bash
+git clone https://github.com/by3lish/swipe-clean.git
 cd swipe-clean
-
-2. Install Dependencies
-
 flutter pub get
-
-3. Configure Photo Library Permissions
-
-Ensure `ios/Runner/Info.plist` includes the photo library usage description:
-
-<key>NSPhotoLibraryUsageDescription</key>
-<string>Grant photo library access to review and delete unwanted photos and videos.</string>
-
-4. Run or Build
-
 flutter analyze
+flutter test
 flutter run
+```
 
-For an unsigned or signed iOS release build:
+### iOS Configuration & Release Build
 
-flutter build ios --release --no-codesign
-flutter build ios --release
+Photo library access is declared in [`ios/Runner/Info.plist`](ios/Runner/Info.plist) via `NSPhotoLibraryUsageDescription`.
 
-Current Limitations
+* **Unsigned release build**:
+  ```bash
+  flutter build ios --release --no-codesign
+  ```
+* **Signed device/App Store build**: Configure your Apple Developer Team and signing profile in `ios/Runner.xcworkspace`, then run:
+  ```bash
+  flutter build ios --release
+  ```
 
-* Deletion is deferred until explicitly confirmed in the trash review sheet and iOS system dialog.
-* Swipe undo history is maintained per session in memory and resets on app restart or album switch.
-* Automated widget/unit tests are not yet included; `ios/RunnerTests/RunnerTests.swift` is a template stub.
+---
 
-License
+## CI / CD
 
-No license has been specified yet.
+Every push to `main`/`master` (and manual workflow dispatches) triggers [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml) on `macos-latest`:
+
+1. Sets up stable Flutter and fetches dependencies (`flutter pub get`)
+2. Runs static analysis (`flutter analyze`) and unit tests (`flutter test`)
+3. Compiles `Runner.app` (`flutter build ios --release --no-codesign`)
+4. Packages and uploads `SwipeClean-Unsigned-IPA` (`swipe_clean_unsigned.ipa`) as a 14-day workflow artifact
+
+---
+
+## Dependencies
+
+* [`photo_manager`](https://pub.dev/packages/photo_manager) (`^3.12.0`) — Photo/video library access, album queries, thumbnails, Limited Access picker, and batch deletion
+* [`video_player`](https://pub.dev/packages/video_player) (`^2.9.5`) — Native `AVPlayer`-backed inline and fullscreen video playback
+* [`cupertino_icons`](https://pub.dev/packages/cupertino_icons) (`^1.0.8`) — iOS icon assets
+* [`flutter_lints`](https://pub.dev/packages/flutter_lints) (`^4.0.0`) — Recommended Flutter/Dart lint rules
+
+---
+
+## License
+
+No license file has been specified for this repository yet. Add a `LICENSE` file before distributing or accepting third-party contributions under specific terms.

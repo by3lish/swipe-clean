@@ -155,6 +155,12 @@ class ThumbnailCacheService {
     }
   }
 
+  /// Inserts bytes into [tier] for unit testing cache eviction and tier fallback.
+  @visibleForTesting
+  void debugPutForTest(String assetId, Uint8List bytes, ThumbnailTier tier) {
+    _put(assetId, bytes, tier);
+  }
+
   void _put(String assetId, Uint8List bytes, ThumbnailTier tier) {
     final LinkedHashMap<String, Uint8List> cache = _cacheForTier(tier);
     final int limit = _limitForTier(tier);

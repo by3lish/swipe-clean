@@ -1,5 +1,5 @@
 name: swipe_clean
-description: "Gallery cleaner for iOS"
+description: "A dark-glass swipe cleaner for iOS photo and video libraries."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev

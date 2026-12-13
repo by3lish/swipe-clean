@@ -31,9 +31,21 @@ class GalleryStorage {
   static const String _keptFileName = 'kept_ids.txt';
   static const String _trashFileName = 'trash_ids.txt';
 
+  final Directory? _overrideDocsDir;
   Directory? _cachedDocsDir;
 
+  GalleryStorage({Directory? documentsDirectory})
+      : _overrideDocsDir = documentsDirectory;
+
   Directory _getSandboxDocumentsDir() {
+    final Directory? override = _overrideDocsDir;
+    if (override != null) {
+      if (!override.existsSync()) {
+        override.createSync(recursive: true);
+      }
+      return override;
+    }
+
     final Directory? cached = _cachedDocsDir;
     if (cached != null && cached.existsSync()) {
       return cached;
