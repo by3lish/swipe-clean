@@ -125,7 +125,7 @@ Photo library access is declared in [`ios/Runner/Info.plist`](ios/Runner/Info.pl
 Every push to `main`/`master` (and manual workflow dispatches) triggers [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml) on `macos-latest`:
 
 1. Sets up stable Flutter and fetches dependencies (`flutter pub get`)
-2. Runs static analysis (`flutter analyze`) and unit tests (`flutter test`)
+2. Runs static analysis (`flutter analyze --no-fatal-infos`) and unit tests (`flutter test`)
 3. Compiles `Runner.app` (`flutter build ios --release --no-codesign`)
 4. Packages and uploads `SwipeClean-Unsigned-IPA` (`swipe_clean_unsigned.ipa`) as a 14-day workflow artifact
 
