@@ -1,6 +1,3 @@
-import 'dart:typed_data';
-import 'dart:ui' show FontFeature;
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -350,8 +347,6 @@ class _FullscreenPreviewPageState extends State<FullscreenPreviewPage>
   Widget build(BuildContext context) {
     final Uint8List? bytes = _imageBytes;
     final VideoPlayerController? videoController = _videoController;
-    final bool videoReady =
-        _isVideo && videoController != null && videoController.value.isInitialized;
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -375,80 +370,83 @@ class _FullscreenPreviewPageState extends State<FullscreenPreviewPage>
           ),
 
           // Center play/pause overlay for videos
-          if (_isVideo && (videoReady || _isLoadingVideo || _videoFailed))
+          if (_isVideo && _isLoadingVideo)
+            const Center(
+              child: GlassSurface(
+                borderRadius: 999,
+                backgroundAlpha: 165,
+                padding: EdgeInsets.all(16),
+                child: SizedBox(
+                  width: 28,
+                  height: 28,
+                  child: CircularProgressIndicator(strokeWidth: 2.4),
+                ),
+              ),
+            )
+          else if (_isVideo && _videoFailed)
             Center(
-              child: _isLoadingVideo
-                  ? GlassSurface(
-                      borderRadius: 999,
-                      backgroundAlpha: 165,
-                      padding: const EdgeInsets.all(16),
-                      child: const SizedBox(
-                        width: 28,
-                        height: 28,
-                        child: CircularProgressIndicator(strokeWidth: 2.4),
+              child: GlassSurface(
+                borderRadius: 20,
+                backgroundAlpha: 175,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                      Icons.videocam_off_rounded,
+                      size: 18,
+                      color: Colors.white.withAlpha(200),
+                    ),
+                    const SizedBox(width: 8),
+                    const Text('Could not play video'),
+                    const SizedBox(width: 8),
+                    TextButton(
+                      onPressed: _initVideo,
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else if (_isVideo &&
+              videoController != null &&
+              videoController.value.isInitialized)
+            Center(
+              child: ValueListenableBuilder<VideoPlayerValue>(
+                valueListenable: videoController,
+                builder: (
+                  BuildContext context,
+                  VideoPlayerValue value,
+                  _,
+                ) {
+                  final bool showOverlay = !value.isPlaying || _chromeVisible;
+                  return IgnorePointer(
+                    ignoring: !showOverlay,
+                    child: AnimatedOpacity(
+                      duration: const Duration(milliseconds: 180),
+                      opacity: showOverlay ? 1.0 : 0.0,
+                      child: GlassSurface(
+                        borderRadius: 999,
+                        backgroundAlpha: 155,
+                        child: IconButton(
+                          iconSize: 38,
+                          padding: const EdgeInsets.all(14),
+                          onPressed: _togglePlayPause,
+                          icon: Icon(
+                            value.isPlaying
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded,
+                            color: Colors.white,
+                          ),
+                        ),
                       ),
-                    )
-                  : _videoFailed
-                      ? GlassSurface(
-                          borderRadius: 20,
-                          backgroundAlpha: 175,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 12,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                Icons.videocam_off_rounded,
-                                size: 18,
-                                color: Colors.white.withAlpha(200),
-                              ),
-                              const SizedBox(width: 8),
-                              const Text('Could not play video'),
-                              const SizedBox(width: 8),
-                              TextButton(
-                                onPressed: _initVideo,
-                                child: const Text('Retry'),
-                              ),
-                            ],
-                          ),
-                        )
-                      : videoReady && videoController != null
-                          ? ValueListenableBuilder<VideoPlayerValue>(
-                              valueListenable: videoController,
-                              builder: (
-                                BuildContext context,
-                                VideoPlayerValue value,
-                                _,
-                              ) {
-                                final bool showOverlay =
-                                    !value.isPlaying || _chromeVisible;
-                                return IgnorePointer(
-                                  ignoring: !showOverlay,
-                                  child: AnimatedOpacity(
-                                    duration: const Duration(milliseconds: 180),
-                                    opacity: showOverlay ? 1.0 : 0.0,
-                                    child: GlassSurface(
-                                      borderRadius: 999,
-                                      backgroundAlpha: 155,
-                                      child: IconButton(
-                                        iconSize: 38,
-                                        padding: const EdgeInsets.all(14),
-                                        onPressed: _togglePlayPause,
-                                        icon: Icon(
-                                          value.isPlaying
-                                              ? Icons.pause_rounded
-                                              : Icons.play_arrow_rounded,
-                                          color: Colors.white,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              },
-                            )
-                          : const SizedBox.shrink(),
+                    ),
+                  );
+                },
+              ),
             ),
 
           // Top frosted header — slides & fades completely off-screen on all devices
@@ -574,8 +572,10 @@ class _FullscreenPreviewPageState extends State<FullscreenPreviewPage>
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          if (videoReady)
-                            _buildVideoPlaybackBar(videoController!),
+                          if (_isVideo &&
+                              videoController != null &&
+                              videoController.value.isInitialized)
+                            _buildVideoPlaybackBar(videoController),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: <Widget>[

@@ -826,10 +826,10 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
 
   Widget _buildAlbumDropdown() {
     if (_albums.isEmpty || _currentAlbum == null) {
-      return GlassSurface(
+      return const GlassSurface(
         borderRadius: 999,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-        child: const Text(
+        padding: EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+        child: Text(
           'Swipe Clean',
           style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
         ),
