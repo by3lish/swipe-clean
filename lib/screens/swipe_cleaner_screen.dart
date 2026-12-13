@@ -49,11 +49,13 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
   int _currentPage = 0;
   int _albumLoadEpoch = 0;
   int _keptResetEpoch = 0;
+  int _activeOverlayCount = 0;
 
   bool _isLoading = true;
   bool _isFetchingPage = false;
   bool _hasMore = true;
   bool _isResumingCheck = false;
+  bool _isAppForeground = true;
 
   @override
   void initState() {
@@ -73,8 +75,14 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused) {
+      if (_isAppForeground) {
+        setState(() => _isAppForeground = false);
+      }
       _saveStateToDiskSync();
     } else if (state == AppLifecycleState.resumed) {
+      if (!_isAppForeground) {
+        setState(() => _isAppForeground = true);
+      }
       _handleAppResumed();
     }
   }
@@ -453,23 +461,33 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
 
   Future<void> _openFullscreenPreview(AssetEntity asset) async {
     HapticFeedback.selectionClick();
-    final FullscreenPreviewResult? result =
-        await Navigator.of(context).push<FullscreenPreviewResult>(
-      PageRouteBuilder<FullscreenPreviewResult>(
-        opaque: false,
-        transitionDuration: const Duration(milliseconds: 220),
-        reverseTransitionDuration: const Duration(milliseconds: 180),
-        pageBuilder: (BuildContext context, Animation<double> animation, _) {
-          return FadeTransition(
-            opacity: animation,
-            child: FullscreenPreviewPage(
-              asset: asset,
-              thumbnailCache: _thumbnailCache,
-            ),
-          );
-        },
-      ),
-    );
+    setState(() => _activeOverlayCount++);
+
+    FullscreenPreviewResult? result;
+    try {
+      result = await Navigator.of(context).push<FullscreenPreviewResult>(
+        PageRouteBuilder<FullscreenPreviewResult>(
+          opaque: false,
+          transitionDuration: const Duration(milliseconds: 220),
+          reverseTransitionDuration: const Duration(milliseconds: 180),
+          pageBuilder: (BuildContext context, Animation<double> animation, _) {
+            return FadeTransition(
+              opacity: animation,
+              child: FullscreenPreviewPage(
+                asset: asset,
+                thumbnailCache: _thumbnailCache,
+              ),
+            );
+          },
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _activeOverlayCount = (_activeOverlayCount - 1).clamp(0, 99);
+        });
+      }
+    }
 
     if (!mounted || result == null || result == FullscreenPreviewResult.none) {
       return;
@@ -485,6 +503,7 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
   void _showKeptReviewSheet() {
     if (_keptIds.isEmpty) return;
     HapticFeedback.mediumImpact();
+    setState(() => _activeOverlayCount++);
 
     showModalBottomSheet<void>(
       context: context,
@@ -551,12 +570,19 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
           },
         );
       },
-    );
+    ).whenComplete(() {
+      if (mounted) {
+        setState(() {
+          _activeOverlayCount = (_activeOverlayCount - 1).clamp(0, 99);
+        });
+      }
+    });
   }
 
   void _showTrashReviewSheet() {
     if (_trashQueue.isEmpty) return;
     HapticFeedback.mediumImpact();
+    setState(() => _activeOverlayCount++);
 
     showModalBottomSheet<void>(
       context: context,
@@ -593,7 +619,13 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
           onExecuteBatchDelete: _commitTrashDeletion,
         );
       },
-    );
+    ).whenComplete(() {
+      if (mounted) {
+        setState(() {
+          _activeOverlayCount = (_activeOverlayCount - 1).clamp(0, 99);
+        });
+      }
+    });
   }
 
   Future<List<String>?> _commitTrashDeletion(List<AssetEntity> targets) async {
@@ -943,6 +975,7 @@ class _SwipeCleanerScreenState extends State<SwipeCleanerScreen>
               thumbnailCache: _thumbnailCache,
               swipeProgressNotifier: _swipeProgressNotifier,
               controller: _deckController,
+              pauseActiveVideo: !_isAppForeground || _activeOverlayCount > 0,
               onSwipeCommitted: _onSwipeCommitted,
               onInspectAsset: _openFullscreenPreview,
             ),

@@ -5,8 +5,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:photo_manager/photo_manager.dart';
+import 'package:video_player/video_player.dart';
 
 import '../models/gallery_models.dart';
+import '../services/asset_video_loader.dart';
 import '../services/thumbnail_cache.dart';
 import '../theme/app_theme.dart';
 import 'glass_widgets.dart';
@@ -38,6 +40,7 @@ class SwipeDeck extends StatefulWidget {
   final ThumbnailCacheService thumbnailCache;
   final ValueNotifier<double> swipeProgressNotifier;
   final SwipeDeckController controller;
+  final bool pauseActiveVideo;
   final void Function(AssetEntity asset, bool keep) onSwipeCommitted;
   final void Function(AssetEntity asset) onInspectAsset;
 
@@ -47,6 +50,7 @@ class SwipeDeck extends StatefulWidget {
     required this.thumbnailCache,
     required this.swipeProgressNotifier,
     required this.controller,
+    this.pauseActiveVideo = false,
     required this.onSwipeCommitted,
     required this.onInspectAsset,
   });
@@ -107,8 +111,6 @@ class _SwipeDeckState extends State<SwipeDeck> with TickerProviderStateMixin {
     final String? newTopId =
         widget.visibleAssets.isNotEmpty ? widget.visibleAssets.first.id : null;
 
-    // Reset transient drag/exit state whenever the active card changes externally
-    // (e.g., undo, album switch, or restored photo from Kept review).
     if (oldTopId != newTopId) {
       _snapController.stop();
       _exitController.stop();
@@ -146,7 +148,10 @@ class _SwipeDeckState extends State<SwipeDeck> with TickerProviderStateMixin {
           Offset.lerp(_exitStartOffset, _exitTargetOffset, curvedT) ??
               _exitTargetOffset;
     });
-    _syncProgressNotifier(forceDirection: _exitKeep ? 1.0 : -1.0, minFloor: curvedT);
+    _syncProgressNotifier(
+      forceDirection: _exitKeep ? 1.0 : -1.0,
+      minFloor: curvedT,
+    );
   }
 
   void _onExitStatusChanged(AnimationStatus status) {
@@ -196,7 +201,6 @@ class _SwipeDeckState extends State<SwipeDeck> with TickerProviderStateMixin {
   void _onPanUpdate(DragUpdateDetails details) {
     if (_isAnimatingOut || !_isDragging) return;
 
-    // Gentle vertical damping so horizontal swiping feels anchored and fluid.
     final Offset dampedDelta = Offset(
       details.delta.dx,
       details.delta.dy * 0.45,
@@ -267,7 +271,6 @@ class _SwipeDeckState extends State<SwipeDeck> with TickerProviderStateMixin {
     final double screenWidth = MediaQuery.sizeOf(context).width;
     final double direction = keep ? 1.0 : -1.0;
 
-    // Speed up exit slightly for fast flings, while keeping button taps readable.
     final double speedFactor =
         (velocityX.abs() / 1600.0).clamp(0.0, 1.0);
     final int durationMs = (260 - (speedFactor * 75)).round();
@@ -302,7 +305,6 @@ class _SwipeDeckState extends State<SwipeDeck> with TickerProviderStateMixin {
 
     final List<Widget> stackChildren = <Widget>[];
 
-    // Render from back (depth 2) to front (depth 0)
     for (int depth = stackCount - 1; depth >= 0; depth--) {
       final AssetEntity asset = assets[depth];
 
@@ -335,8 +337,9 @@ class _SwipeDeckState extends State<SwipeDeck> with TickerProviderStateMixin {
                       _DeckCardTile(
                         asset: asset,
                         thumbnailCache: widget.thumbnailCache,
-                        swipeProgress: progress,
                         isInteractiveTop: true,
+                        isPlaybackAllowed:
+                            !widget.pauseActiveVideo && !_isAnimatingOut,
                       ),
                       if (absProgress > 0.14)
                         _SwipeStampOverlay(
@@ -351,7 +354,6 @@ class _SwipeDeckState extends State<SwipeDeck> with TickerProviderStateMixin {
           ),
         );
       } else {
-        // Interpolate depth 1 -> 0 and depth 2 -> 1 smoothly with drag progress.
         final double baseScale = depth == 1 ? 0.94 : 0.88;
         final double targetScale = depth == 1 ? 1.0 : 0.94;
         final double baseOffsetY = depth == 1 ? 13.0 : 25.0;
@@ -378,8 +380,8 @@ class _SwipeDeckState extends State<SwipeDeck> with TickerProviderStateMixin {
                   child: _DeckCardTile(
                     asset: asset,
                     thumbnailCache: widget.thumbnailCache,
-                    swipeProgress: 0.0,
                     isInteractiveTop: false,
+                    isPlaybackAllowed: false,
                   ),
                 ),
               ),
@@ -400,14 +402,14 @@ class _SwipeDeckState extends State<SwipeDeck> with TickerProviderStateMixin {
 class _DeckCardTile extends StatefulWidget {
   final AssetEntity asset;
   final ThumbnailCacheService thumbnailCache;
-  final double swipeProgress;
   final bool isInteractiveTop;
+  final bool isPlaybackAllowed;
 
   const _DeckCardTile({
     required this.asset,
     required this.thumbnailCache,
-    required this.swipeProgress,
     required this.isInteractiveTop,
+    required this.isPlaybackAllowed,
   });
 
   @override
@@ -418,19 +420,124 @@ class _DeckCardTileState extends State<_DeckCardTile> {
   Uint8List? _bytes;
   bool _failed = false;
 
+  VideoPlayerController? _videoController;
+  int _videoEpoch = 0;
+  bool _isLoadingVideo = false;
+  bool _isMuted = true;
+
   @override
   void initState() {
     super.initState();
     _ensureLoaded();
+    if (widget.isInteractiveTop && widget.asset.type == AssetType.video) {
+      _initVideo(notifyLoading: false);
+    }
   }
 
   @override
   void didUpdateWidget(covariant _DeckCardTile oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.asset.id != widget.asset.id) {
+
+    final bool assetChanged = oldWidget.asset.id != widget.asset.id;
+    final bool topChanged = oldWidget.isInteractiveTop != widget.isInteractiveTop;
+
+    if (assetChanged) {
       _bytes = null;
       _failed = false;
       _ensureLoaded();
+    }
+
+    if (assetChanged || topChanged) {
+      _disposeVideo(notify: false);
+      if (widget.isInteractiveTop && widget.asset.type == AssetType.video) {
+        _initVideo(notifyLoading: false);
+      }
+    } else if (oldWidget.isPlaybackAllowed != widget.isPlaybackAllowed) {
+      _syncPlaybackState();
+    }
+  }
+
+  @override
+  void dispose() {
+    _videoEpoch++;
+    _disposeVideo(notify: false);
+    super.dispose();
+  }
+
+  void _disposeVideo({bool notify = true}) {
+    _videoEpoch++;
+    final VideoPlayerController? controller = _videoController;
+    _videoController = null;
+    _isLoadingVideo = false;
+    if (controller != null) {
+      controller.dispose();
+    }
+    if (notify && mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _initVideo({bool notifyLoading = true}) async {
+    if (!widget.isInteractiveTop || widget.asset.type != AssetType.video) return;
+    final int epoch = ++_videoEpoch;
+    final String targetAssetId = widget.asset.id;
+
+    if (notifyLoading && mounted) {
+      setState(() => _isLoadingVideo = true);
+    } else {
+      _isLoadingVideo = true;
+    }
+
+    final VideoPlayerController? controller =
+        await createAssetVideoController(widget.asset, mixWithOthers: true);
+
+    if (!mounted ||
+        epoch != _videoEpoch ||
+        !widget.isInteractiveTop ||
+        widget.asset.id != targetAssetId) {
+      await controller?.dispose();
+      return;
+    }
+
+    if (controller == null) {
+      setState(() => _isLoadingVideo = false);
+      return;
+    }
+
+    await controller.setLooping(true);
+    await controller.setVolume(_isMuted ? 0.0 : 1.0);
+    if (widget.isPlaybackAllowed) {
+      await controller.play();
+    }
+
+    if (!mounted || epoch != _videoEpoch) {
+      await controller.dispose();
+      return;
+    }
+
+    setState(() {
+      _videoController = controller;
+      _isLoadingVideo = false;
+    });
+  }
+
+  Future<void> _syncPlaybackState() async {
+    final VideoPlayerController? controller = _videoController;
+    if (controller == null || !controller.value.isInitialized) return;
+    if (widget.isPlaybackAllowed) {
+      await controller.play();
+    } else {
+      await controller.pause();
+    }
+  }
+
+  Future<void> _toggleMute() async {
+    final VideoPlayerController? controller = _videoController;
+    HapticFeedback.selectionClick();
+    final bool nextMuted = !_isMuted;
+    setState(() => _isMuted = nextMuted);
+    if (controller != null && controller.value.isInitialized) {
+      await controller.setVolume(nextMuted ? 0.0 : 1.0);
     }
   }
 
@@ -477,22 +584,88 @@ class _DeckCardTileState extends State<_DeckCardTile> {
     });
   }
 
+  Widget _buildMediaContent(Uint8List? bytes) {
+    final VideoPlayerController? controller = _videoController;
+    if (controller != null && controller.value.isInitialized) {
+      final Size size = controller.value.size;
+      if (size.width > 0 && size.height > 0) {
+        return FittedBox(
+          fit: BoxFit.contain,
+          child: SizedBox(
+            width: size.width,
+            height: size.height,
+            child: VideoPlayer(controller),
+          ),
+        );
+      }
+      return Center(
+        child: AspectRatio(
+          aspectRatio: controller.value.aspectRatio > 0
+              ? controller.value.aspectRatio
+              : 16 / 9,
+          child: VideoPlayer(controller),
+        ),
+      );
+    }
+
+    if (bytes != null) {
+      return Image.memory(
+        bytes,
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+      );
+    }
+
+    if (_failed) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.cloud_off_rounded,
+                size: 40,
+                color: Colors.white.withAlpha(130),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Could not load preview',
+                style: TextStyle(
+                  color: Colors.white.withAlpha(190),
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Item may be stored in iCloud or unavailable offline.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Colors.white.withAlpha(120),
+                ),
+              ),
+              const SizedBox(height: 12),
+              FilledButton.tonalIcon(
+                onPressed: () => _ensureLoaded(forceRetry: true),
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('Retry'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return const Center(
+      child: CircularProgressIndicator(strokeWidth: 2.2),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final double absProgress = widget.swipeProgress.abs();
-    final Color? directionColor = widget.swipeProgress > 0.05
-        ? AppTheme.keepAccent
-        : (widget.swipeProgress < -0.05 ? AppTheme.trashAccent : null);
-
-    final Color borderColor = directionColor != null
-        ? Color.lerp(
-            Colors.white.withAlpha(32),
-            directionColor.withAlpha(220),
-            absProgress,
-          )!
-        : Colors.white.withAlpha(26);
-
     final Uint8List? bytes = _bytes;
+    final bool isVideo = widget.asset.type == AssetType.video;
 
     return Container(
       width: double.infinity,
@@ -501,8 +674,8 @@ class _DeckCardTileState extends State<_DeckCardTile> {
         color: AppTheme.cardBackground,
         borderRadius: BorderRadius.circular(28),
         border: Border.all(
-          color: borderColor,
-          width: directionColor != null ? 1.0 + (absProgress * 1.4) : 1.0,
+          color: Colors.white.withAlpha(32),
+          width: 1.0,
         ),
         boxShadow: <BoxShadow>[
           BoxShadow(
@@ -510,79 +683,15 @@ class _DeckCardTileState extends State<_DeckCardTile> {
             blurRadius: 28,
             offset: const Offset(0, 14),
           ),
-          if (directionColor != null && absProgress > 0.12)
-            BoxShadow(
-              color: directionColor.withAlpha((absProgress * 65).round()),
-              blurRadius: 34,
-              spreadRadius: 1,
-            ),
         ],
       ),
       clipBehavior: Clip.antiAlias,
       child: Stack(
         fit: StackFit.expand,
         children: <Widget>[
-          if (bytes != null)
-            Image.memory(
-              bytes,
-              fit: BoxFit.contain,
-              gaplessPlayback: true,
-            )
-          else if (_failed)
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Icon(
-                      Icons.cloud_off_rounded,
-                      size: 40,
-                      color: Colors.white.withAlpha(130),
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      'Could not load preview',
-                      style: TextStyle(
-                        color: Colors.white.withAlpha(190),
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Item may be stored in iCloud or unavailable offline.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Colors.white.withAlpha(120),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    FilledButton.tonalIcon(
-                      onPressed: () => _ensureLoaded(forceRetry: true),
-                      icon: const Icon(Icons.refresh_rounded, size: 18),
-                      label: const Text('Retry'),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          else
-            const Center(
-              child: CircularProgressIndicator(strokeWidth: 2.2),
-            ),
+          _buildMediaContent(bytes),
 
-          // Subtle directional color wash across card while dragging
-          if (directionColor != null && absProgress > 0.08)
-            IgnorePointer(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: directionColor.withAlpha((absProgress * 28).round()),
-                ),
-              ),
-            ),
-
-          // Top-left media badge (Video duration / Live Photo) + top-right zoom hint
+          // Top-left media badge + top-right audio/zoom controls
           Positioned(
             top: 14,
             left: 14,
@@ -590,65 +699,117 @@ class _DeckCardTileState extends State<_DeckCardTile> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: <Widget>[
-                MediaTypeBadge(asset: widget.asset),
-                if (widget.isInteractiveTop && bytes != null)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withAlpha(135),
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: Colors.white.withAlpha(26),
-                        width: 0.8,
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    MediaTypeBadge(asset: widget.asset),
+                    if (isVideo && _isLoadingVideo) ...<Widget>[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.all(5),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withAlpha(155),
+                          shape: BoxShape.circle,
+                        ),
+                        child: const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(strokeWidth: 1.8),
+                        ),
                       ),
-                    ),
-                    child: Icon(
-                      Icons.zoom_out_map_rounded,
-                      size: 14,
-                      color: Colors.white.withAlpha(205),
-                    ),
-                  ),
+                    ],
+                  ],
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (widget.isInteractiveTop &&
+                        isVideo &&
+                        _videoController != null) ...<Widget>[
+                      GestureDetector(
+                        onTap: _toggleMute,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withAlpha(155),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: Colors.white.withAlpha(32),
+                              width: 0.8,
+                            ),
+                          ),
+                          child: Icon(
+                            _isMuted
+                                ? Icons.volume_off_rounded
+                                : Icons.volume_up_rounded,
+                            size: 15,
+                            color: Colors.white.withAlpha(220),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    if (widget.isInteractiveTop &&
+                        (bytes != null || _videoController != null))
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withAlpha(155),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: Colors.white.withAlpha(32),
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Icon(
+                          Icons.zoom_out_map_rounded,
+                          size: 14,
+                          color: Colors.white.withAlpha(210),
+                        ),
+                      ),
+                  ],
+                ),
               ],
             ),
           ),
 
-          // Bottom gradient metadata bar
+          // Compact metadata pill so card background stays a single uniform color
           Positioned(
-            bottom: 0,
-            left: 0,
-            right: 0,
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(16, 36, 16, 14),
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.bottomCenter,
-                  end: Alignment.topCenter,
-                  colors: <Color>[
-                    Colors.black.withAlpha(215),
-                    Colors.black.withAlpha(95),
-                    Colors.transparent,
-                  ],
+            bottom: 14,
+            left: 14,
+            right: 14,
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 6,
                 ),
-              ),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      '${formatAssetTimestamp(widget.asset.createDateTime)} • '
-                      '${formatAssetDimensions(widget.asset)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: Colors.white.withAlpha(215),
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
+                decoration: BoxDecoration(
+                  color: Colors.black.withAlpha(165),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: Colors.white.withAlpha(28),
+                    width: 0.8,
                   ),
-                ],
+                ),
+                child: Text(
+                  '${formatAssetTimestamp(widget.asset.createDateTime)} • '
+                  '${formatAssetDimensions(widget.asset)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: Colors.white.withAlpha(225),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
               ),
             ),
           ),

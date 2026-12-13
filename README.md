@@ -8,8 +8,8 @@ Features
 
 * Swipe to organize — Swipe right to keep an item or left to queue it for deletion with spring snap-back and velocity-aware fly-off physics.
 * Button controls — Use the frosted bottom action dock for Trash, Undo, or Keep.
-* Fullscreen zoom inspection — Tap any active card to open a pinch-to-zoom / double-tap preview with quick Keep or Trash actions.
-* Photos, videos, and Live Photos — Browse both images and videos across albums with duration and Live Photo indicators.
+* Fullscreen zoom & video player — Tap any active card to open a pinch-to-zoom / double-tap image preview or interactive video player with audio, scrubber, and quick Keep or Trash actions.
+* Photos, videos, and Live Photos — Auto-play muted videos right on the swipe deck (with on-card mute toggle), plus duration and Live Photo badges across albums.
 * Undo — Reverse recent swipes within the current album session, automatically staying synchronized with review-sheet changes.
 * Album selection — Browse non-empty media albums with live progress and updated post-deletion counts.
 * Keep review — Review kept items, move mistakes to the trash queue, return items to the active deck, or reset kept history.
@@ -66,6 +66,7 @@ Tech Stack
 * Flutter — Cross-platform UI framework (Material 3).
 * Dart — Programming language (`^3.5.4`).
 * photo_manager — Media permissions, album queries, thumbnail generation, and batch deletion (`^3.12.0`).
+* video_player — Inline muted deck video previews and fullscreen video playback with scrubber and audio controls (`^2.9.5`).
 * Flutter HapticFeedback — Tactile feedback on threshold crossing, swipes, and sheet actions.
 
 Requirements
@@ -104,7 +105,6 @@ flutter build ios --release
 
 Current Limitations
 
-* Video assets display a high-resolution keyframe and duration badge rather than inline video playback (keeping zero external media-player dependencies).
 * Deletion is deferred until explicitly confirmed in the trash review sheet and iOS system dialog.
 * Swipe undo history is maintained per session in memory and resets on app restart or album switch.
 * Automated widget/unit tests are not yet included; `ios/RunnerTests/RunnerTests.swift` is a template stub.
